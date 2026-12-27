@@ -1,0 +1,165 @@
+name: GIS debs
+
+# Builds GDAL, PDAL, GRASS, the GDAL-GRASS driver and QGIS from GitHub sources as packages that
+# replace the UbuntuGIS ones on Ubuntu 24.04 (noble). Runs weekly and by hand. A manual run can publish the debs as a prerelease.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdal_ref:
+        description: 'GDAL branch, tag, full commit SHA or "latest-release" (empty = master)'
+        type: string
+        default: ''
+      pdal_ref:
+        description: 'PDAL branch, tag, full commit SHA or "latest-release" (empty = master)'
+        type: string
+        default: ''
+      grass_ref:
+        description: 'GRASS branch, tag, full commit SHA or "latest-release" (empty = main)'
+        type: string
+        default: ''
+      gdal_grass_ref:
+        description: 'GDAL-GRASS driver branch, tag, full commit SHA or "latest-release" (empty = main)'
+        type: string
+        default: ''
+      qgis_ref:
+        description: 'QGIS 3 branch, tag, full commit SHA or "latest-release" (empty = release-3_44)'
+        type: string
+        default: ''
+      release:
+        description: Publish the debs as a GitHub prerelease
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 3 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Add UbuntuGIS PPA
+        run: scripts/add-ubuntugis.sh
+
+      # github.workspace holds the host path in container jobs, so set this from the shell.
+      - name: Configure ccache
+        run: |
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >>"$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >>"$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-
+
+      - name: Build GDAL
+        env:
+          GDAL_REF: ${{ inputs.gdal_ref }}
+        run: scripts/build-gdal-debs.sh "$GDAL_REF"
+
+      - name: Install the new GDAL
+        run: apt-get install -y --no-install-recommends ./dist/*.deb
+
+      - name: Build PDAL
+        env:
+          PDAL_REF: ${{ inputs.pdal_ref }}
+        run: scripts/build-pdal-debs.sh "$PDAL_REF"
+
+      - name: Install the new PDAL
+        run: apt-get install -y --no-install-recommends ./dist/*.deb
+
+      - name: Build GRASS
+        env:
+          GRASS_REF: ${{ inputs.grass_ref }}
+        run: scripts/build-grass-debs.sh "$GRASS_REF"
+
+      - name: Install the new GRASS
+        run: apt-get install -y --no-install-recommends ./dist/*.deb
+
+      - name: Build the GDAL-GRASS driver
+        env:
+          GDAL_GRASS_REF: ${{ inputs.gdal_grass_ref }}
+        run: scripts/build-gdal-grass-debs.sh "$GDAL_GRASS_REF"
+
+      - name: Build QGIS
+        env:
+          QGIS_REF: ${{ inputs.qgis_ref }}
+        run: scripts/build-qgis-debs.sh "$QGIS_REF"
+
+      # Also after a failed or cancelled build, so that the next run continues from there.
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gis-debs-noble-amd64
+          path: dist/*.deb
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: gis-debs-noble-amd64
+          path: dist
+
+      - name: Install the UbuntuGIS packages
+        run: |
+          scripts/add-ubuntugis.sh
+          apt-get install -y --no-install-recommends gdal-bin libgdal-dev grass grass-dev pdal libpdal-dev \
+            libpdal-plugins libgdal-plugin-grass libqgis-dev qgis qgis-server
+
+      - name: Replace them with the new packages
+        run: apt-get install -y --no-install-recommends ./dist/*.deb
+
+      - name: Test
+        run: scripts/smoke-test.sh dist
+
+  release:
+    if: inputs.release
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: gis-debs-noble-amd64
+          path: dist
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: noble-${{ github.run_number }}
+        run: |
+          # GitHub replaces "~" in asset names, so rename before computing checksums.
+          for f in dist/*~*; do mv "$f" "${f//\~/.}"; done
+          (cd dist && sha256sum -- *.deb >SHA256SUMS)
+          (cd dist && ls -- *.deb) >notes.txt
+          gh release create "$TAG" dist/* --prerelease --target "$GITHUB_SHA" \
+            --title "GDAL, PDAL, GRASS and QGIS debs for Ubuntu 24.04, build $GITHUB_RUN_NUMBER" --notes-file notes.txt
